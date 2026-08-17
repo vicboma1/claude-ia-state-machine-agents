@@ -1,0 +1,141 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  MAVEN_OPTS: "-Dmaven.repo.local=.m2/repository"
+
+jobs:
+  build:
+    name: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Maven repository
+        uses: actions/cache@v4
+        with:
+          path: .m2/repository
+          key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
+          restore-keys: |
+            ${{ runner.os }}-maven-
+
+      - name: Compile
+        run: docker compose run --rm -e MAVEN_OPTS app mvn clean compile
+
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Maven repository
+        uses: actions/cache@v4
+        with:
+          path: .m2/repository
+          key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
+          restore-keys: |
+            ${{ runner.os }}-maven-
+
+      - name: Test
+        run: docker compose run --rm -e MAVEN_OPTS app mvn clean test
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: surefire-reports
+          path: target/surefire-reports/
+          if-no-files-found: ignore
+
+      # jacoco:report is bound to the `test` phase in pom.xml, so `mvn clean test` above
+      # already produced target/site/jacoco/. The files are written by root inside the
+      # container onto the bind mount, but the container's default umask (022) leaves them
+      # world-readable, so the unprivileged `runner` user can read them without chown.
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jacoco-coverage-report
+          path: target/site/jacoco/
+          # `warn` rather than `ignore`: coverage quietly disappearing is exactly the
+          # regression worth surfacing, and warn still does not fail the job.
+          if-no-files-found: warn
+
+      # Makes coverage visible on every run without gating the build. Cannot fail the job.
+      - name: Coverage summary
+        if: always()
+        run: |
+          csv=target/site/jacoco/jacoco.csv
+          if [ ! -f "$csv" ]; then
+            echo "No JaCoCo CSV report found at $csv" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          {
+            echo "### JaCoCo coverage (reported, not enforced)"
+            echo
+            echo "| Counter | Covered | Missed | Coverage |"
+            echo "|---|---:|---:|---:|"
+            awk -F, 'NR > 1 { im += $4; ic += $5; bm += $6; bc += $7; lm += $8; lc += $9 }
+              END {
+                if (im + ic > 0) printf "| Instructions | %d | %d | %.2f%% |\n", ic, im, 100 * ic / (im + ic)
+                if (bm + bc > 0) printf "| Branches | %d | %d | %.2f%% |\n", bc, bm, 100 * bc / (bm + bc)
+                if (lm + lc > 0) printf "| Lines | %d | %d | %.2f%% |\n", lc, lm, 100 * lc / (lm + lc)
+              }' "$csv"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # `compile` y `test` nunca ejecutan la fase package, asi que un jar no ejecutable era invisible
+  # para el CI. Ojo al detalle que hace este job util: antes del arreglo del POM, `mvn package`
+  # salia con exit 0 y producia un jar plano sin Main-Class. Ejecutar package no basta como guard
+  # -- hay que comprobar el contenido del artefacto.
+  package:
+    name: package
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Maven repository
+        uses: actions/cache@v4
+        with:
+          path: .m2/repository
+          key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
+          restore-keys: |
+            ${{ runner.os }}-maven-
+
+      # Los tests ya corrieron en el job anterior; aqui interesa el artefacto.
+      - name: Package
+        run: docker compose run --rm -e MAVEN_OPTS app mvn clean package -DskipTests
+
+      - name: Assert the jar is an executable Spring Boot jar
+        run: |
+          set -euo pipefail
+          jar=$(ls target/*.jar)
+          echo "Inspeccionando $jar"
+
+          if ! unzip -p "$jar" META-INF/MANIFEST.MF | grep -q '^Main-Class:'; then
+            echo "::error::El jar no declara Main-Class: spring-boot-maven-plugin:repackage no se ejecuto." \
+              "java -jar fallaria con 'no main manifest attribute'."
+            unzip -p "$jar" META-INF/MANIFEST.MF
+            exit 1
+          fi
+
+          libs=$(unzip -l "$jar" | grep -c 'BOOT-INF/lib/.*\.jar' || true)
+          if [ "$libs" -eq 0 ]; then
+            echo "::error::El jar no lleva dependencias anidadas en BOOT-INF/lib: no es un fat jar."
+            exit 1
+          fi
+          echo "OK: Main-Class presente y $libs dependencias anidadas."
+
+      - name: Upload application jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: application-jar
+          path: target/*.jar
+          if-no-files-found: error

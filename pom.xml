@@ -1,0 +1,168 @@
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>com.example</groupId>
+    <artifactId>claude-ia-state-machine-agents</artifactId>
+    <version>1.0.0</version>
+
+    <properties>
+        <java.version>21</java.version>
+        <spring.boot.version>3.3.0</spring.boot.version>
+        <!-- Sin spring-boot-starter-parent estas dos no tienen valor por defecto, y Maven cae al
+             encoding de plataforma: cp1252 en el Windows de desarrollo, UTF-8 en el Linux del CI.
+             El spec exige UTF-8 y lista unicode como caso borde, asi que se fija explicitamente. -->
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
+        <!-- 0.8.13 officially supports Java 23/24 class files; Java 21 support landed in
+             0.8.11, so this is comfortably ahead of our target. Do not go below 0.8.11. -->
+        <jacoco.version>0.8.13</jacoco.version>
+    </properties>
+
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-dependencies</artifactId>
+                <version>${spring.boot.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+
+    <dependencies>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-web</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <!-- testSourceDirectory eliminado: src/test/java es el valor por defecto de Maven y no
+             necesita declararse. Declarar src/test/ rompia la correspondencia ruta-paquete, con lo
+             que patrones como com/example/**/*Test.java no casaban con nada (cero tests, build en
+             verde) y los IDE marcaban el paquete como incorrecto. -->
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <version>3.2.5</version>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <version>3.11.0</version>
+                <configuration>
+                    <!-- Referencia a la propiedad en lugar de repetir el 21: antes java.version
+                         era codigo muerto (nada la leia, porque es spring-boot-starter-parent quien
+                         la mapea a maven.compiler.release), asi que habia dos fuentes de verdad y
+                         editar la propiedad no tenia ningun efecto. -->
+                    <release>${java.version}</release>
+                </configuration>
+            </plugin>
+            <!-- Este POM importa spring-boot-dependencies como BOM en vez de heredar de
+                 spring-boot-starter-parent. El scope `import` solo aporta dependencyManagement,
+                 NO pluginManagement, asi que de aqui no llegaba ni la version del plugin ni el
+                 binding del goal `repackage`. Consecuencia: `mvn package` producia un jar plano,
+                 sin Main-Class ni dependencias anidadas, que fallaba con "no main manifest
+                 attribute". Ambas cosas se declaran explicitamente. -->
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+                <version>${spring.boot.version}</version>
+                <executions>
+                    <execution>
+                        <id>repackage</id>
+                        <goals>
+                            <goal>repackage</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
+
+            <!-- Code coverage.
+
+                 Declared LAST on purpose: within a single lifecycle phase Maven runs plugin
+                 executions in POM declaration order, so binding jacoco:report to `test` after
+                 maven-surefire-plugin guarantees the report is generated once target/jacoco.exec
+                 has been written by the test run. -->
+            <plugin>
+                <groupId>org.jacoco</groupId>
+                <artifactId>jacoco-maven-plugin</artifactId>
+                <version>${jacoco.version}</version>
+                <executions>
+                    <!-- Default phase: initialize. Exports the agent JVM arg into the `argLine`
+                         property, which surefire picks up automatically because this POM does
+                         not set <argLine> itself. If surefire ever gains an explicit <argLine>,
+                         it MUST include @{argLine} or coverage will silently be empty. -->
+                    <execution>
+                        <id>jacoco-prepare-agent</id>
+                        <goals>
+                            <goal>prepare-agent</goal>
+                        </goals>
+                    </execution>
+
+                    <!-- jacoco:report binds to `verify` by default. CI runs `mvn clean test`,
+                         which never reaches verify, so it is rebound to `test`.
+                         Output: target/site/jacoco/{index.html,jacoco.xml,jacoco.csv} -->
+                    <execution>
+                        <id>jacoco-report</id>
+                        <phase>test</phase>
+                        <goals>
+                            <goal>report</goal>
+                        </goals>
+                    </execution>
+
+                    <!-- NOTE: no `check` execution on purpose. Coverage is reported, not
+                         enforced. See the commented-out threshold block below the plugin. -->
+                </executions>
+            </plugin>
+            <!--
+                 OPT-IN COVERAGE GATE - paste this <execution> into the jacoco-maven-plugin
+                 <executions> block above once coverage is high enough to defend.
+
+                 Bound to `test` rather than `verify` so it actually gates the current CI
+                 command (`mvn clean test`). It must come AFTER jacoco-report so the report
+                 data exists; `haltOnFailure` defaults to true, so the build fails on breach.
+
+                    <execution>
+                        <id>jacoco-check</id>
+                        <phase>test</phase>
+                        <goals>
+                            <goal>check</goal>
+                        </goals>
+                        <configuration>
+                            <rules>
+                                <rule>
+                                    <element>BUNDLE</element>
+                                    <limits>
+                                        <limit>
+                                            <counter>LINE</counter>
+                                            <value>COVEREDRATIO</value>
+                                            <minimum>0.60</minimum>
+                                        </limit>
+                                        <limit>
+                                            <counter>BRANCH</counter>
+                                            <value>COVEREDRATIO</value>
+                                            <minimum>0.50</minimum>
+                                        </limit>
+                                    </limits>
+                                </rule>
+                            </rules>
+                        </configuration>
+                    </execution>
+            -->
+        </plugins>
+    </build>
+
+</project>
+
